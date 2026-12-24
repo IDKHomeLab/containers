@@ -41,10 +41,17 @@
       format: "json",
       transformTemplates: ['{"releases":[{"version": $[0].version}]}'],
     },
+    // Sonarr has its own update service. Keep version= (any recent v4): without it,
+    // the newest release listed for main is 4.0.9.2244.
+    sonarr: {
+      defaultRegistryUrlTemplate: "https://services.sonarr.tv/v1/update/{{lookup (split packageName ':') 1}}/changes?version=4.0.10.0&os=linuxmusl&runtime=netcore",
+      format: "json",
+      transformTemplates: ['{"releases":[{"version": $[0].version}]}'],
+    },
   },
   packageRules: [
     // Servarr versions have four parts (7.0.3.10918), which is not semver.
-    { matchDatasources: ["custom.servarr"], versioning: "loose" },
+    { matchDatasources: ["custom.servarr", "custom.sonarr"], versioning: "loose" },
 
     // Commit messages
     { matchPackageNames: ["*"], semanticCommitType: "chore" },
