@@ -1,0 +1,8 @@
+# https://github.com/hadolint/hadolint#configure
+ignored:
+  # Alpine removes old package versions from its repositories, so pinned versions break later builds.
+  - DL3018
+  # Images run as nobody:nogroup by convention (65534:65534 on Alpine).
+  - DL3066
+  # RUN uses BusyBox ash, which supports ${VAR/pattern/replacement}.
+  - SC3060

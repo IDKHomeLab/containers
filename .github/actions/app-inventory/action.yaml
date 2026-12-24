@@ -1,0 +1,56 @@
+---
+# yaml-language-server: $schema=https://json.schemastore.org/github-action.json
+name: App Inventory
+description: Returns the apps in the apps directory and the published image of each of their channels
+
+outputs:
+  apps:
+    description: App names (JSON array)
+    value: ${{ steps.inventory.outputs.apps }}
+  images:
+    description: Published images, one per channel of every app (JSON array of {app, branch, image})
+    value: ${{ steps.inventory.outputs.images }}
+
+runs:
+  using: composite
+  steps:
+    - name: App Inventory
+      id: inventory
+      shell: bash
+      run: |
+        set -euo pipefail
+
+        # GHCR image names must be lowercase, repository owners may not be.
+        REGISTRY="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}"
+
+        APPS='[]'
+        IMAGES='[]'
+
+        for DIR in apps/*/; do
+            # Ignore stray directories that are not buildable apps.
+            [[ -f "${DIR}docker-bake.hcl" ]] || continue
+
+            APP=$(basename "$DIR")
+            APPS=$(jq --compact-output --arg app "$APP" '. + [$app]' <<< "$APPS")
+
+            PRINT=$(cd "$DIR" && docker buildx bake default --print --progress=quiet)
+            PRIMARY=$(cd "$DIR" && docker buildx bake --list type=variables,format=json --progress=quiet \
+                | jq --raw-output '.[] | select(.name == "PRIMARY_BRANCH") | .value')
+
+            # One image per channel in the `default` group. The primary channel is
+            # tagged `latest`, the others `<branch>` (see the metadata job in app-build).
+            ENTRIES=$(jq --compact-output --arg app "$APP" --arg registry "$REGISTRY" --arg primary "$PRIMARY" '
+                [ .group.default.targets[] as $t
+                  | .target[$t].args.BRANCH as $branch
+                  | { app: $app, branch: $branch,
+                      image: "\($registry)/\($app):\(if $branch == $primary then "latest" else $branch end)" } ]
+            ' <<< "$PRINT")
+            IMAGES=$(jq --compact-output --argjson entries "$ENTRIES" '. + $entries' <<< "$IMAGES")
+        done
+
+        {
+          echo "apps=${APPS}"
+          echo "images=${IMAGES}"
+        } >> "$GITHUB_OUTPUT"
+
+        jq . <<< "$IMAGES"

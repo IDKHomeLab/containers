@@ -1,0 +1,118 @@
+---
+# yaml-language-server: $schema=https://json.schemastore.org/github-action.json
+name: App Options
+description: Takes an app and returns its channels, which of them changed, platforms and source from its docker-bake.hcl file
+
+inputs:
+  app:
+    description: App Name
+    required: true
+  base-sha:
+    description: Commit to compare against to find changed channels. Empty (or all zeros) means every channel counts as changed.
+    required: false
+    default: ""
+  channel:
+    description: Only return this channel (its branch name). Takes precedence over base-sha.
+    required: false
+    default: ""
+
+outputs:
+  platforms:
+    description: Platforms (JSON array)
+    value: ${{ steps.options.outputs.platforms }}
+  source:
+    description: Source
+    value: ${{ steps.options.outputs.source }}
+  channels:
+    description: All channels (JSON array of {target, branch, version, primary})
+    value: ${{ steps.options.outputs.channels }}
+  changed-channels:
+    description: Channels that need building (same shape as channels)
+    value: ${{ steps.options.outputs.changed-channels }}
+
+runs:
+  using: composite
+  steps:
+    - name: App Options
+      id: options
+      shell: bash
+      working-directory: ./apps/${{ inputs.app }}
+      env:
+        APP: ${{ inputs.app }}
+        APP_DIR: apps/${{ inputs.app }}
+        BASE_SHA: ${{ inputs.base-sha }}
+        CHANNEL: ${{ inputs.channel }}
+      run: |
+        set -euo pipefail
+
+        PRINT=$(docker buildx bake default --print --progress=quiet)
+        VARIABLES=$(docker buildx bake --list type=variables,format=json --progress=quiet)
+
+        SOURCE=$(jq --raw-output '.[] | select(.name == "SOURCE") | .value' <<< "$VARIABLES")
+        PRIMARY=$(jq --raw-output '.[] | select(.name == "PRIMARY_BRANCH") | .value' <<< "$VARIABLES")
+
+        # One entry per target in the `default` group, i.e. one per channel.
+        CHANNELS=$(\
+            jq --compact-output --arg primary "$PRIMARY" '
+                [ .group.default.targets[] as $t
+                  | .target[$t]
+                  | { target: $t, branch: .args.BRANCH, version: .args.VERSION }
+                  | .primary = (.branch == $primary) ]
+            ' <<< "$PRINT" \
+        )
+        PLATFORMS=$(jq --compact-output '.target[.group.default.targets[0]].platforms' <<< "$PRINT")
+
+        # Work out which channels need building. Anything that can't be proven
+        # unchanged falls back to building every channel.
+        CHANGED="$CHANNELS"
+        REASON="all channels"
+
+        if [[ -n "$CHANNEL" ]]; then
+            CHANGED=$(jq --compact-output --arg channel "$CHANNEL" '[.[] | select(.branch == $channel)]' <<< "$CHANNELS")
+            if [[ "$CHANGED" == "[]" ]]; then
+                AVAILABLE=$(jq --raw-output 'map(.branch) | join(", ")' <<< "$CHANNELS")
+                echo "::error::Unknown channel '${CHANNEL}' for ${APP}. Available: ${AVAILABLE}"
+                exit 1
+            fi
+            REASON="requested channel ${CHANNEL}"
+        elif [[ -z "$BASE_SHA" || "$BASE_SHA" =~ ^0+$ ]]; then
+            REASON="no base commit"
+        elif ! git -C "$GITHUB_WORKSPACE" cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            REASON="base commit ${BASE_SHA} is not available"
+        else
+            FILES=$(git -C "$GITHUB_WORKSPACE" diff --name-only "$BASE_SHA" HEAD -- "${APP_DIR}")
+            OTHER=$(grep -vxF "${APP_DIR}/docker-bake.hcl" <<< "$FILES" || true)
+            BASE_DIR="${RUNNER_TEMP}/base-bake"
+            mkdir -p "$BASE_DIR"
+
+            if [[ -n "$OTHER" ]]; then
+                REASON="files shared by every channel changed"
+            elif ! git -C "$GITHUB_WORKSPACE" show "${BASE_SHA}:${APP_DIR}/docker-bake.hcl" > "${BASE_DIR}/docker-bake.hcl" 2>/dev/null; then
+                REASON="docker-bake.hcl did not exist at ${BASE_SHA}"
+            elif ! BASE_PRINT=$(docker buildx bake -f "${BASE_DIR}/docker-bake.hcl" default --print --progress=quiet 2>/dev/null) \
+                || ! BASE_VARIABLES=$(docker buildx bake -f "${BASE_DIR}/docker-bake.hcl" --list type=variables,format=json --progress=quiet 2>/dev/null); then
+                REASON="docker-bake.hcl at ${BASE_SHA} could not be resolved"
+            elif [[ "$(jq --raw-output '.[] | select(.name == "PRIMARY_BRANCH") | .value' <<< "$BASE_VARIABLES")" != "$PRIMARY" ]]; then
+                REASON="PRIMARY_BRANCH changed"
+            else
+                # A target that is missing at base is null there, so new channels count as changed.
+                CHANGED=$(\
+                    jq --compact-output --argjson head "$PRINT" --argjson base "$BASE_PRINT" '
+                        [ .[] | select($head.target[.target] != $base.target[.target]) ]
+                    ' <<< "$CHANNELS" \
+                )
+                REASON="docker-bake.hcl changed since ${BASE_SHA}"
+            fi
+        fi
+
+        {
+          echo "platforms=${PLATFORMS}"
+          echo "source=${SOURCE}"
+          echo "channels=${CHANNELS}"
+          echo "changed-channels=${CHANGED}"
+        } >> "$GITHUB_OUTPUT"
+
+        {
+          echo "### ${APP}"
+          echo "Building: $(jq --raw-output 'if length == 0 then "nothing" else map(.branch) | join(", ") end' <<< "$CHANGED") (${REASON})"
+        } >> "$GITHUB_STEP_SUMMARY"

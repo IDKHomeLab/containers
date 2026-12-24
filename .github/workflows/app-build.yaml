@@ -1,0 +1,250 @@
+---
+# yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
+name: App Build
+
+# Builds and tests an app. Pull requests call this directly, releases go through
+# app-builder. Callers grant `contents: read`, plus `packages: read` to only build
+# and test or `packages: write` to push the images by digest (release).
+on:
+  workflow_call:
+    inputs:
+      app:
+        type: string
+        description: App Name
+        required: true
+      no-cache:
+        type: boolean
+        description: No Cache
+        required: false
+        default: false
+      release:
+        type: boolean
+        description: Release
+        required: true
+      base-sha:
+        type: string
+        description: Commit to compare against, only channels changed since then are built (empty builds all)
+        required: false
+        default: ""
+      channel:
+        type: string
+        description: Only build this channel (empty builds all changed channels)
+        required: false
+        default: ""
+    outputs:
+      app-exists:
+        description: Whether the app was already published before this run
+        value: ${{ jobs.plan.outputs.app-exists }}
+      channels:
+        description: Channels that were built (JSON array)
+        value: ${{ jobs.plan.outputs.channels }}
+      registry:
+        description: Registry and owner the images belong to
+        value: ${{ jobs.plan.outputs.registry }}
+      source:
+        description: Source of the app
+        value: ${{ jobs.plan.outputs.source }}
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      app-exists: ${{ steps.app-exists.outputs.exists }}
+      platforms: ${{ steps.app-options.outputs.platforms }}
+      registry: ${{ steps.registry.outputs.registry }}
+      source: ${{ steps.app-options.outputs.source }}
+      channels: ${{ steps.app-options.outputs.changed-channels }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the base commit is needed to find changed channels
+          persist-credentials: false
+
+      - name: Check For Existing App
+        uses: $/.github/actions/app-exists
+        id: app-exists
+        with:
+          app: ${{ inputs.app }}
+
+      - name: Get App Options
+        uses: $/.github/actions/app-options
+        id: app-options
+        with:
+          app: ${{ inputs.app }}
+          base-sha: ${{ inputs.base-sha }}
+          channel: ${{ inputs.channel }}
+
+      # GHCR image names must be lowercase, repository owners may not be.
+      - name: Get Registry
+        id: registry
+        env:
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          echo "registry=ghcr.io/${OWNER,,}" >> "$GITHUB_OUTPUT"
+
+  meta:
+    if: ${{ needs.plan.outputs.channels != '[]' }}
+    name: Metadata (${{ matrix.channel.branch }})
+    needs:
+      - plan
+    runs-on: ubuntu-26.04
+    permissions: {}
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: ${{ fromJson(needs.plan.outputs.channels) }}
+    steps:
+      - name: Build App Metadata
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        id: meta
+        env:
+          DOCKER_METADATA_ANNOTATIONS_LEVELS: manifest,index
+        with:
+          flavor: latest=false
+          images: |
+            ${{ needs.plan.outputs.registry }}/${{ inputs.app }}
+          # The primary channel is tagged `latest` and `<version>`; the others `<branch>` and `<version>-<branch>`.
+          tags: |
+            type=raw,value=latest,enable=${{ inputs.release && matrix.channel.primary }}
+            type=raw,value=${{ matrix.channel.branch }},enable=${{ inputs.release && !matrix.channel.primary }}
+            type=raw,value=${{ matrix.channel.version }},enable=${{ inputs.release && matrix.channel.primary }}
+            type=raw,value=${{ matrix.channel.version }}-${{ matrix.channel.branch }},enable=${{ inputs.release && !matrix.channel.primary }}
+            type=raw,value=sandbox-${{ matrix.channel.branch }},enable=${{ !inputs.release }}
+
+      - name: Upload Bake Metadata
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.app }}-${{ matrix.channel.target }}-bake-metadata
+          path: ${{ steps.meta.outputs.bake-file }}
+          if-no-files-found: error
+          retention-days: 1
+
+  build:
+    if: ${{ needs.plan.outputs.channels != '[]' }}
+    name: Build (${{ matrix.channel.branch }}, ${{ matrix.platform }})
+    needs:
+      - plan
+      - meta
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: ${{ fromJson(needs.plan.outputs.channels) }}
+        platform: ${{ fromJson(needs.plan.outputs.platforms) }}
+    runs-on: ${{ startsWith(matrix.platform, 'linux/arm') && 'ubuntu-26.04-arm' || 'ubuntu-26.04' }}
+    # No permissions here on purpose: the job gets what the caller grants, so pull
+    # requests build with `packages: read` and only releases with `packages: write`.
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Get Target Architecture
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        id: target
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        with:
+          script: |
+            core.setOutput('arch', process.env.PLATFORM.split('/').pop());
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Download Bake Metadata
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.app }}-${{ matrix.channel.target }}-bake-metadata
+          path: ${{ runner.temp }}
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build App
+        uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
+        id: bake
+        with:
+          files: |
+            ./docker-bake.hcl
+            cwd://${{ runner.temp }}/docker-metadata-action-bake.json
+          set: |
+            *.args.VENDOR=${{ github.repository_owner }}
+            *.cache-from=${{ format('type=registry,ref={0}/build_cache:{1}-{2}-{3},mode=max', needs.plan.outputs.registry, inputs.app, matrix.channel.branch, steps.target.outputs.arch) }}
+            *.cache-to=${{ inputs.release && format('type=registry,ref={0}/build_cache:{1}-{2}-{3},mode=max,compression=zstd,force-compression=true', needs.plan.outputs.registry, inputs.app, matrix.channel.branch, steps.target.outputs.arch) || '' }}
+            *.labels.org.opencontainers.image.title=${{ inputs.app }}
+            *.labels.org.opencontainers.image.url=https://${{ needs.plan.outputs.registry }}/${{ inputs.app }}
+            *.labels.org.opencontainers.image.version=${{ matrix.channel.version }}
+            *.labels.org.opencontainers.image.revision=${{ github.sha }}
+            *.labels.org.opencontainers.image.vendor=${{ github.repository_owner }}
+            *.no-cache=${{ inputs.no-cache }}
+            *.output=${{ inputs.release && format('type=image,name={0}/{1},push-by-digest=true,name-canonical=true,push=true,compression=zstd,force-compression=true', needs.plan.outputs.registry, inputs.app) || 'type=docker' }}
+            *.platform=${{ matrix.platform }}
+            *.tags=${{ ! inputs.release && format('{0}/{1}:sandbox-{2}', needs.plan.outputs.registry, inputs.app, matrix.channel.branch) || '' }}
+          source: ./apps/${{ inputs.app }}
+          targets: ${{ matrix.channel.target }}
+
+      # Releases push by digest and never load the image, so test the pushed digest.
+      # It is still untagged here: a failing test stops the digest upload, so the
+      # merge, attest and announce jobs never see it.
+      # Pull requests load the sandbox image into the local daemon instead.
+      - name: Get Test Image
+        id: test-image
+        env:
+          APP: ${{ inputs.app }}
+          BRANCH: ${{ matrix.channel.branch }}
+          METADATA: ${{ steps.bake.outputs.metadata }}
+          RELEASE: ${{ inputs.release }}
+          REGISTRY: ${{ needs.plan.outputs.registry }}
+          TARGET: ${{ matrix.channel.target }}
+        run: |
+          if [[ "$RELEASE" == "true" ]]; then
+              DIGEST=$(jq -r --arg target "$TARGET" '.[$target]["containerimage.digest"]' <<< "$METADATA")
+              IMAGE="${REGISTRY}/${APP}@${DIGEST}"
+          else
+              IMAGE="${REGISTRY}/${APP}:sandbox-${BRANCH}"
+          fi
+          echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Test App
+        env:
+          APP_DIR: apps/${{ inputs.app }}
+          TEST_IMAGE: ${{ steps.test-image.outputs.image }}
+        run: |
+          if ! compgen -G "${APP_DIR}/*_test.go" > /dev/null; then
+              echo "::error::${APP_DIR} has no tests, add ${APP_DIR}/container_test.go (see CONTRIBUTING, Testing)"
+              exit 1
+          fi
+          go test -v -count=1 -timeout 10m "./${APP_DIR}/..."
+
+      - name: Export Digest
+        if: ${{ inputs.release }}
+        env:
+          METADATA: ${{ steps.bake.outputs.metadata }}
+          TARGET: ${{ matrix.channel.target }}
+        run: |
+          mkdir -p "${RUNNER_TEMP}/digests"
+          DIGEST=$(jq -r --arg target "$TARGET" '.[$target]["containerimage.digest"]' <<< "$METADATA")
+          touch "${RUNNER_TEMP}/digests/${DIGEST#sha256:}"
+
+      - name: Upload Digest
+        if: ${{ inputs.release }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.app }}-${{ matrix.channel.target }}-digests-${{ steps.target.outputs.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1

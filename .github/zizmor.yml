@@ -1,0 +1,8 @@
+---
+rules:
+  dangerous-triggers:
+    ignore:
+      # Retry Release uses workflow_run but checks out nothing and runs no code
+      # from the triggering run: it only re-runs the failed jobs of a
+      # push-triggered (trusted) Release run via the API.
+      - retry-release.yaml

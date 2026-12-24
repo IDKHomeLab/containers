@@ -1,0 +1,16 @@
+# Secrets
+.env
+.env.*
+*.pem
+
+# Go test output
+*.test
+*.out
+go.work
+go.work.sum
+
+# Personal editor and tool settings
+.vscode/
+.idea/
+.claude/settings.local.json
+CLAUDE.local.md
