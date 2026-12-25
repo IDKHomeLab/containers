@@ -27,7 +27,7 @@ variable "VERSION_MASTER" {
 
 # renovate: datasource=custom.servarr depName=radarr branch=develop
 variable "VERSION_DEVELOP" {
-  default = "7.1.1.11035"
+  default = "7.1.2.11103"
 }
 
 # renovate: datasource=custom.servarr depName=radarr branch=nightly
