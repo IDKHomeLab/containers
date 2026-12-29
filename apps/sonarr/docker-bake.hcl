@@ -27,7 +27,7 @@ variable "VERSION_MAIN" {
 
 # renovate: datasource=custom.sonarr depName=sonarr branch=develop
 variable "VERSION_DEVELOP" {
-  default = "5.0.0.3190"
+  default = "5.0.0.3250"
 }
 
 // Release targets built by CI, one per channel (the BRANCH arg is the channel name).
