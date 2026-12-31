@@ -32,7 +32,7 @@ variable "VERSION_DEVELOP" {
 
 # renovate: datasource=custom.servarr depName=radarr branch=nightly
 variable "VERSION_NIGHTLY" {
-  default = "7.2.1.11161"
+  default = "7.2.1.11179"
 }
 
 // Release targets built by CI, one per channel (the BRANCH arg is the channel name).
